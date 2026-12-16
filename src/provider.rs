@@ -441,9 +441,12 @@ impl DockerProvider for CliProvider {
 
 pub struct BollardProvider {
     context: String,
-    #[allow(dead_code)]
-    socket: String,
-    docker: Option<bollard::Docker>,
+    /// Caminho do socket sem o esquema (`unix://`).
+    path: String,
+    /// Client com a versão de API negociada com o daemon (uma vez por
+    /// provider). `API_DEFAULT_VERSION` fica acima da API máxima de engines
+    /// anteriores a `1.57`, que respondem 400 "client version is too new".
+    docker: tokio::sync::OnceCell<bollard::Docker>,
     info_timeout: Duration,
     stats_timeout: Duration,
     inspect_timeout: Duration,
@@ -465,23 +468,33 @@ impl BollardProvider {
             .strip_prefix("unix://")
             .unwrap_or(&socket)
             .to_string();
-        // Sem panic: sem socket (ex. Mac sem Docker Desktop) vira erro tratável no collect.
-        let docker =
-            bollard::Docker::connect_with_socket(&path, 10, bollard::API_DEFAULT_VERSION).ok();
         Self {
             context,
-            socket,
-            docker,
+            path,
+            docker: tokio::sync::OnceCell::new(),
             info_timeout,
             stats_timeout,
             inspect_timeout,
         }
     }
 
-    fn connect(&self) -> anyhow::Result<bollard::Docker> {
+    /// Negocia a versão da API na primeira chamada e reaproveita o resultado;
+    /// daemon indisponível não é cacheado (a próxima chamada tenta de novo).
+    async fn connect(&self) -> anyhow::Result<bollard::Docker> {
         self.docker
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("sem socket docker em {}", self.socket))
+            .get_or_try_init(|| async {
+                let client = bollard::Docker::connect_with_socket(
+                    &self.path,
+                    10,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .map_err(|_| anyhow::anyhow!("sem socket docker em {}", self.path))?;
+                client.negotiate_version().await.map_err(|e| {
+                    anyhow::Error::new(e).context(format!("versão da API docker em {}", self.path))
+                })
+            })
+            .await
+            .cloned()
     }
 }
 
@@ -495,7 +508,7 @@ impl DockerProvider for BollardProvider {
     }
 
     async fn system_info(&self) -> anyhow::Result<(u32, u64)> {
-        let docker = self.connect()?;
+        let docker = self.connect().await?;
         let fut = docker.info();
         let info = tokio::time::timeout(self.info_timeout, fut)
             .await
@@ -509,7 +522,7 @@ impl DockerProvider for BollardProvider {
     async fn list_stats(&self) -> anyhow::Result<Vec<RawStats>> {
         use bollard::query_parameters::ListContainersOptionsBuilder;
         use futures_util::StreamExt;
-        let docker = self.connect()?;
+        let docker = self.connect().await?;
         let containers = tokio::time::timeout(
             self.info_timeout,
             docker.list_containers(Some(
@@ -592,7 +605,7 @@ impl DockerProvider for BollardProvider {
         &self,
         ids: &[String],
     ) -> anyhow::Result<Vec<(String, ContainerLimits)>> {
-        let docker = self.connect()?;
+        let docker = self.connect().await?;
         let (cores, mem) = self
             .system_info()
             .await
@@ -832,10 +845,14 @@ mod tests {
     }
 
     async fn write_unix_http_response(stream: &mut tokio::net::UnixStream, body: &str) {
+        write_unix_http_status(stream, "200 OK", body).await;
+    }
+
+    async fn write_unix_http_status(stream: &mut tokio::net::UnixStream, status: &str, body: &str) {
         use tokio::io::AsyncWriteExt;
 
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -843,6 +860,47 @@ mod tests {
             .write_all(response.as_bytes())
             .await
             .expect("write HTTP response");
+    }
+
+    /// Corpo do `GET /version` de um daemon cuja API máxima é `1.max_minor`.
+    fn fake_daemon_version_body(max_minor: u8) -> String {
+        format!(
+            r#"{{"Version":"29.1.0","ApiVersion":"1.{max_minor}","ApiVersionMin":"1.24","Os":"linux","Arch":"arm64"}}"#
+        )
+    }
+
+    /// Menor versão da API pedida no path (`GET /v1.54/info` → `54`);
+    /// `None` quando a request vai sem versão (`GET /version`).
+    fn requested_api_minor(request: &str) -> Option<u8> {
+        let path = request.split_whitespace().nth(1)?;
+        path.strip_prefix("/v1.")?.split('/').next()?.parse().ok()
+    }
+
+    /// Daemon que anuncia `1.max_minor` e, como o Engine real, reponde 400 a
+    /// qualquer client com versão acima da máxima suportada.
+    async fn serve_daemon_with_api_max(
+        listener: tokio::net::UnixListener,
+        max_minor: u8,
+        requests: usize,
+    ) {
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().await.expect("accept API connection");
+            let request = read_unix_http_request(&mut stream).await;
+            let first_line = request.lines().next().unwrap_or_default();
+            let requested = requested_api_minor(first_line);
+            if first_line.contains("/version ") {
+                let body = fake_daemon_version_body(max_minor);
+                write_unix_http_response(&mut stream, &body).await;
+            } else if requested.is_some_and(|minor| minor > max_minor) {
+                let body = format!(
+                    r#"{{"message":"client version 1.{} is too new. Maximum supported API version is 1.{max_minor}"}}"#,
+                    requested.unwrap_or_default()
+                );
+                write_unix_http_status(&mut stream, "400 Bad Request", &body).await;
+            } else {
+                write_unix_http_response(&mut stream, r#"{"NCPU":2,"MemTotal":4294967296}"#).await;
+            }
+        }
     }
 
     /// Timeouts explícitos e generosos do teste (issue #11): o fake responde
@@ -1293,11 +1351,14 @@ mod tests {
         let id = format!("abcdef123456{}", "0".repeat(52));
         let server_id = id.clone();
         let server = tokio::spawn(async move {
-            for _ in 0..5 {
+            // version, list, stats, info, info (inspect_limits), inspect
+            for _ in 0..6 {
                 let (mut stream, _) = listener.accept().await.expect("accept API connection");
                 let request = read_unix_http_request(&mut stream).await;
                 let first_line = request.lines().next().unwrap_or_default();
-                let body = if first_line.contains("/containers/json") {
+                let body = if first_line.contains("/version ") {
+                    fake_daemon_version_body(57)
+                } else if first_line.contains("/containers/json") {
                     format!(r#"[{{"Id":"{server_id}","Names":["/web"]}}]"#)
                 } else if first_line.contains("/stats?") || first_line.contains("/stats ") {
                     serde_json::json!({
@@ -1378,7 +1439,6 @@ mod tests {
     /// End-to-end Unix-socket API test with a fake Docker Engine (macOS/Linux).
     #[tokio::test]
     async fn bollard_connects_to_macos_style_unix_socket() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
         let dir = std::env::temp_dir().join(format!(
@@ -1391,39 +1451,20 @@ mod tests {
         let socket = dir.join("docker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept API connection");
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            loop {
-                let read = stream.read(&mut buffer).await.expect("read API request");
-                if read == 0 {
-                    break;
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept API connection");
+                let request = read_unix_http_request(&mut stream).await;
+                let request_line = request.lines().next().unwrap_or_default();
+                if request_line.contains("/version ") {
+                    write_unix_http_response(&mut stream, &fake_daemon_version_body(57)).await;
+                    continue;
                 }
-                request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
+                assert!(
+                    request_line.contains("/info "),
+                    "unexpected request: {request_line}"
+                );
+                write_unix_http_response(&mut stream, r#"{"NCPU":8,"MemTotal":17179869184}"#).await;
             }
-            let request_line = String::from_utf8_lossy(&request)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            assert!(
-                request_line.contains("/info "),
-                "unexpected request: {request_line}"
-            );
-
-            let body = r#"{"NCPU":8,"MemTotal":17179869184}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .expect("write API response");
         });
 
         let endpoint = format!("unix://{}", socket.display());
@@ -1457,14 +1498,20 @@ mod tests {
         let socket = dir.join("docker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept API connection");
-            let request = read_unix_http_request(&mut stream).await;
-            assert!(request
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .contains("/info "));
-            write_unix_http_response(&mut stream, "{}").await;
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept API connection");
+                let request = read_unix_http_request(&mut stream).await;
+                let request_line = request.lines().next().unwrap_or_default();
+                if request_line.contains("/version ") {
+                    write_unix_http_response(&mut stream, &fake_daemon_version_body(57)).await;
+                    continue;
+                }
+                assert!(
+                    request_line.contains("/info "),
+                    "unexpected: {request_line}"
+                );
+                write_unix_http_response(&mut stream, "{}").await;
+            }
         });
 
         let provider = BollardProvider::new(
@@ -1476,6 +1523,42 @@ mod tests {
         assert_eq!(
             provider.system_info().await.expect("empty info response"),
             (FALLBACK_CORES, FALLBACK_MEM)
+        );
+        server.await.expect("mock Docker API server");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Daemon com API máxima abaixo da default do client: sem negociar
+    /// (`GET /version`) o client pede `1.57` e leva 400 "client version is too
+    /// new" — regressão do bump bollard 0.22 (default 1.57) no runner com
+    /// Docker 29.1 (máx 1.54).
+    #[tokio::test]
+    async fn bollard_negotiates_api_version_with_older_daemon() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dt-api-old-daemon-{}-{}",
+            std::process::id(),
+            NEXT_FAKE_DOCKER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("docker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        // 2 requests: `GET /version` (negociação) + `GET /v1.54/info`.
+        let server = tokio::spawn(serve_daemon_with_api_max(listener, 54, 2));
+        let provider = BollardProvider::new(
+            "old-daemon".into(),
+            format!("unix://{}", socket.display()),
+            TEST_OP_TIMEOUT,
+        );
+
+        assert_eq!(
+            provider
+                .system_info()
+                .await
+                .expect("info on daemon with older API"),
+            (2, 4_294_967_296)
         );
         server.await.expect("mock Docker API server");
         let _ = std::fs::remove_dir_all(&dir);
